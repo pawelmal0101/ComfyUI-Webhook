@@ -2,24 +2,22 @@ import folder_paths
 import os
 import requests
 import json
-import base64
+from io import BytesIO
 from PIL import Image
 import numpy as np
 from comfy.cli_args import args
-from nodes import PngInfo
 
 class Webhook:
     """
     Handles saving generated images and sending webhook notifications.
-    This node saves the output images and sends them to a specified webhook endpoint
-    for further processing or notification purposes.
+    Optimized for faster image saving using JPEG and memory-efficient webhook sending.
     """
     
     def __init__(self):
         self.save_directory = folder_paths.get_output_directory()
         self.asset_type = "output"
         self.name_prefix = ""
-        self.png_compression = 4
+        self.jpeg_quality = 85  # Adjust 0-100 for quality/speed tradeoff
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -53,7 +51,7 @@ class Webhook:
     ):
         custom_metadata = metadata
         
-        # Handle image saving
+        # Determine save path
         output_name = filename_prefix + self.name_prefix
         save_path, base_name, img_counter, sub_path, final_prefix = folder_paths.get_save_image_path(
             output_name, 
@@ -63,33 +61,27 @@ class Webhook:
         )
         
         saved_files = []
-        for idx, img_data in enumerate(images):
-            # Convert tensor to image
-            img_array = 255. * img_data.cpu().numpy()
-            output_img = Image.fromarray(np.clip(img_array, 0, 255).astype(np.uint8))
-            
-            # Prepare metadata if enabled
-            img_metadata = None
-            if not args.disable_metadata:
-                img_metadata = PngInfo()
-                if prompt:
-                    img_metadata.add_text("prompt", json.dumps(prompt))
-                if extra_pnginfo:
-                    for key, value in extra_pnginfo.items():
-                        img_metadata.add_text(key, json.dumps(value))
+        last_output_img = None
 
-            # Generate unique filename
-            current_name = base_name.replace("%batch_num%", str(idx))
-            img_filename = f"{current_name}_{img_counter:05}_.png"
-            full_path = os.path.join(save_path, img_filename)
+        for idx, img_data in enumerate(images):
+            # Efficient tensor -> image conversion
+            img_array = (img_data.mul(255).clamp(0, 255).byte().cpu().numpy())
+            output_img = Image.fromarray(img_array)
             
-            # Save the image
+            # Keep reference to last image for webhook
+            if idx == len(images) - 1:
+                last_output_img = output_img
+
+            # Save image to disk
+            current_name = base_name.replace("%batch_num%", str(idx))
+            img_filename = f"{current_name}_{img_counter:05}_.jpg"
+            full_path = os.path.join(save_path, img_filename)
             output_img.save(
                 full_path,
-                pnginfo=img_metadata,
-                compress_level=self.png_compression
+                format="JPEG",
+                quality=self.jpeg_quality
             )
-            
+
             saved_files.append({
                 "filename": img_filename,
                 "subfolder": sub_path,
@@ -99,23 +91,30 @@ class Webhook:
 
         print(f"Successfully saved images: {saved_files}")
 
-        # Send webhook notification
-        webhook_data = {
-            "metadata": custom_metadata,
-            "external_uid": external_uid,
-            "images": json.dumps(saved_files)
-        }
-        print(f"Preparing webhook data: {webhook_data}")
+        # Send webhook notification with in-memory image (reuse converted image)
+        if webhook_url and last_output_img:
+            buffer = BytesIO()
+            last_output_img.save(
+                buffer,
+                format="JPEG",
+                quality=self.jpeg_quality
+            )
+            buffer.seek(0)
 
-        # Send the last image as attachment
-        webhook_response = requests.post(
-            webhook_url,
-            data=webhook_data,
-            files={"file": open(full_path, "rb")}
-        )
+            webhook_data = {
+                "metadata": custom_metadata,
+                "external_uid": external_uid,
+                "images": json.dumps(saved_files)
+            }
 
-        if webhook_response.status_code >= 300:
-            print(f"Webhook notification failed - Status: {webhook_response.status_code}, Response: {webhook_response.text}")
+            response = requests.post(
+                webhook_url,
+                data=webhook_data,
+                files={"file": ("image.jpg", buffer, "image/jpeg")}
+            )
+
+            if response.status_code >= 300:
+                print(f"Webhook failed - Status: {response.status_code}, Response: {response.text}")
 
         return {"ui": {"images": saved_files}}
 
